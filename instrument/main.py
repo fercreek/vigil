@@ -49,8 +49,8 @@ SCAN_SLEEP_SECONDS = 300
 FOMC_WINDOW_HOURS = 24     # how close to the meeting (either side) rules.py suppresses
 
 
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+def _now(now: datetime | None = None) -> str:
+    return (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")
 
 
 def _parse_iso(value: str) -> datetime | None:
@@ -111,7 +111,8 @@ def _in_cooldown(conn, row, now: datetime | None = None) -> bool:
     return hit is not None
 
 
-def _evaluate_and_store(conn, strategy, symbol: str, candles, suppressions, send: bool) -> bool:
+def _evaluate_and_store(conn, strategy, symbol: str, candles, suppressions,
+                        send: bool, now: datetime | None = None) -> bool:
     """One strategy module, one symbol, the newest closed candle: evaluate,
     store every evaluation, notify on SENT. Same steps regardless of which
     module in STRATEGIES is passed in -- this is what keeps a second (or
@@ -134,7 +135,7 @@ def _evaluate_and_store(conn, strategy, symbol: str, candles, suppressions, send
     if row.get("decision") == "SENT" and not equities.side_allowed(symbol, row["side"]):
         row["decision"] = "SUPPRESSED"
         row["decision_reason"] = equities.side_rejection_reason(symbol, row["side"])
-    if row.get("decision") == "SENT" and _in_cooldown(conn, row):
+    if row.get("decision") == "SENT" and _in_cooldown(conn, row, now=now):
         row["decision"] = "SUPPRESSED"
         row["decision_reason"] = "cooldown: same episode already alerted"
     if row.get("decision") == "SENT":
@@ -159,10 +160,16 @@ def _evaluate_and_store(conn, strategy, symbol: str, candles, suppressions, send
             "SELECT COUNT(*) FROM signals WHERE decision = 'SENT' AND id <= ?",
             (signal_id,)).fetchone()[0]
         # 'SENT' means decided, not delivered: a None return is a lost message.
-        if notify.send_signal(stored, current_price=candles[-1].close) is None:
+        msg_id = notify.send_signal(stored, current_price=candles[-1].close)
+        if msg_id is None:
             watch.record(conn, "telegram", "down",
-                         f"alert {signal_id} decided but not delivered", _now())
-            conn.commit()
+                         f"alert {signal_id} decided but not delivered", _now(now))
+        else:
+            conn.execute(
+                "UPDATE signals SET notified_at = ?, telegram_msg_id = ? WHERE id = ?",
+                (_now(now), str(msg_id), signal_id),
+            )
+        conn.commit()
     return True
 
 
@@ -191,11 +198,13 @@ def _reset_backoff() -> None:
     _idle_wait.clear()
 
 
-def scan_once(conn, symbols=ALL_SYMBOLS, send=True) -> int:
+def scan_once(conn, symbols=ALL_SYMBOLS, send=True,
+              now: datetime | None = None) -> int:
     """Evaluate the newest closed candle of every symbol, against every
     strategy in STRATEGIES. Returns signals sent, pooled across strategies."""
     sent = 0
-    suppressions = _fomc_suppressions(conn, datetime.now(timezone.utc))
+    clock = now or datetime.now(timezone.utc)
+    suppressions = _fomc_suppressions(conn, clock)
     for symbol in symbols:
         # Con 35 simbolos, que uno falle es rutina; que ese fallo se lleve el barrido
         # de los otros 34 no lo es. Se registra por simbolo -- sigue distinguiendose
@@ -205,13 +214,14 @@ def scan_once(conn, symbols=ALL_SYMBOLS, send=True) -> int:
         try:
             candles = fetch_ohlcv(symbol, TIMEFRAME, limit=300)
         except FeedUnavailable as exc:
-            watch.record(conn, f"scan:{symbol}", "down", str(exc), _now())
+            watch.record(conn, f"scan:{symbol}", "down", str(exc), _now(clock))
             conn.commit()
             continue
         if len(candles) < 2:
             continue
         for strategy in STRATEGIES:
-            if _evaluate_and_store(conn, strategy, symbol, candles, suppressions, send):
+            if _evaluate_and_store(conn, strategy, symbol, candles, suppressions,
+                                   send, now=clock):
                 sent += 1
         if candles[-1].ts == _last_bar_seen.get(symbol):
             espera = min(max(_idle_wait.get(symbol, 0.0) * 2, SCAN_SLEEP_SECONDS),
@@ -222,12 +232,13 @@ def scan_once(conn, symbols=ALL_SYMBOLS, send=True) -> int:
         _skip_until[symbol] = time.time() + espera
         _last_bar_seen[symbol] = candles[-1].ts
 
-        watch.record(conn, f"scan:{symbol}", "ok", f"evaluated bar {candles[-1].ts}", _now())
+        watch.record(conn, f"scan:{symbol}", "ok", f"evaluated bar {candles[-1].ts}", _now(clock))
         conn.commit()
     return sent
 
 
-def resolve_pending(conn, max_hold_bars: int = MAX_HOLD_BARS) -> int:
+def resolve_pending(conn, max_hold_bars: int = MAX_HOLD_BARS,
+                    now: datetime | None = None) -> int:
     """Resolve every SENT signal that has no resolution yet and has enough candles."""
     pending = conn.execute(
         "SELECT s.* FROM signals s LEFT JOIN resolutions r ON r.signal_id = s.id "
@@ -240,18 +251,51 @@ def resolve_pending(conn, max_hold_bars: int = MAX_HOLD_BARS) -> int:
                                        row["tp1_price"], row["tp2_price"])
         except InvalidGeometry:
             continue                                        # the schema should have caught it
+        bar_dt = _parse_iso(row["bar_ts"])
+        since_ms = (int(bar_dt.timestamp() * 1000)
+                    if bar_dt is not None and not equities.is_equity(row["symbol"]) else None)
         try:
-            candles = fetch_ohlcv(row["symbol"], row["timeframe"], limit=max_hold_bars + 50)
+            if since_ms is not None:
+                candles = fetch_ohlcv(row["symbol"], row["timeframe"],
+                                      limit=max_hold_bars + 50, since_ms=since_ms)
+            else:
+                candles = fetch_ohlcv(row["symbol"], row["timeframe"],
+                                      limit=max_hold_bars + 50)
         except FeedUnavailable:
             continue                                        # se reintenta en el proximo ciclo
-        after = [c for c in candles if c.ts > row["bar_ts"]]
+        if not candles:
+            continue
+        # Continuidad: si la vela mas antigua que devolvio el feed ya es posterior
+        # al disparo (bar_ts), se perdieron las velas iniciales tras la entrada.
+        # Resolver sobre un tramo desplazado inventaria un resultado falso.
+        earliest_dt = _parse_iso(candles[0].ts)
+        if bar_dt is not None and earliest_dt is not None:
+            if earliest_dt > bar_dt:
+                watch.record(
+                    conn, f"resolve:{row['symbol']}", "gap",
+                    f"signal {row['id']} bar_ts={row['bar_ts']} precedes earliest candle {candles[0].ts}",
+                    _now(now),
+                )
+                conn.commit()
+                continue
+            after = [c for c in candles if (_parse_iso(c.ts) or earliest_dt) > bar_dt]
+        else:
+            if candles[0].ts > row["bar_ts"]:
+                watch.record(
+                    conn, f"resolve:{row['symbol']}", "gap",
+                    f"signal {row['id']} bar_ts={row['bar_ts']} precedes earliest candle {candles[0].ts}",
+                    _now(now),
+                )
+                conn.commit()
+                continue
+            after = [c for c in candles if c.ts > row["bar_ts"]]
         if len(after) < max_hold_bars:
             continue                                        # not enough history yet, try later
         result = resolve(geometry, after, max_bars=max_hold_bars)
         if result.outcome == "VOID":
             continue
         insert_resolution(conn, signal_id=row["id"], resolver_version=RESOLVER_VERSION,
-                          resolved_at=_now(), **result.as_row())
+                          resolved_at=_now(now), **result.as_row())
         conn.commit()
         resolved += 1
     return resolved
@@ -268,12 +312,13 @@ def run_forever(db_path: str | None = None) -> None:
                 resolved = resolve_pending(conn)
                 # Despues de resolver, no antes: la kill-rule mide sobre resueltas,
                 # y evaluarla primero la dejaria siempre una pasada por detras.
-                for entry in kill_rule.evaluate(conn):
-                    notify.send_telegram(kill_rule.announcement(entry))
-                    watch.record(conn, f"kill_rule:{entry['universe']}", "retired",
-                                 f"n={entry['n_resolved']} ci_upper={entry['ci_upper']:+.3f}",
-                                 _now())
-                    conn.commit()
+                for strategy in STRATEGIES:
+                    for entry in kill_rule.evaluate(conn, ruleset=strategy.RULESET_VERSION):
+                        notify.send_telegram(kill_rule.announcement(entry))
+                        watch.record(conn, f"kill_rule:{entry['universe']}", "retired",
+                                     f"n={entry['n_resolved']} ci_upper={entry['ci_upper']:+.3f}",
+                                     _now())
+                        conn.commit()
                 refreshed = knowledge_clock.refresh_if_due(conn, _now())
                 print(f"[{_now()}] sent={sent} resolved={resolved} knowledge={refreshed}")
             except FeedUnavailable as exc:

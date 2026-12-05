@@ -60,18 +60,23 @@ def _record(conn: sqlite3.Connection, universe: str, report: dict[str, Any],
          f"IC95 [{ci_lo:+.3f}, {ci_hi:+.3f}] tras {report['n_resolved']} resueltas"))
 
 
-def evaluate(conn: sqlite3.Connection, now: str | None = None) -> list[dict[str, Any]]:
+def evaluate(conn: sqlite3.Connection, now: str | None = None,
+             ruleset: str | None = None,
+             ci_seed: int | None = None) -> list[dict[str, Any]]:
     """Revisa cada universo vivo y retira los que cumplan el criterio.
 
     Devuelve una entrada por universo RETIRADO EN ESTA PASADA -- no por universo
     ya retirado antes. Eso es lo que permite avisar una sola vez: quien llame
     puede mandar el mensaje sin llevar su propia memoria de a quien ya le aviso.
+    Si `ruleset` se indica, evalua solo las senales de esa version para que un
+    ruleset historico (p. ej. breakout retirado) no contamine al activo.
     """
     nuevos = []
     for universe in scoreboard.UNIVERSES:
         if is_retired(conn, universe):
             continue
-        report = scoreboard.build_report(conn, universe=universe)
+        report = scoreboard.build_report(conn, ruleset=ruleset, universe=universe,
+                                         ci_seed=ci_seed)
         if report["n_resolved"] < scoreboard.KILL_RULE_N:
             continue
         _, ci_hi = report["expectancy_ci"]
@@ -79,7 +84,8 @@ def evaluate(conn: sqlite3.Connection, now: str | None = None) -> list[dict[str,
             continue
         _record(conn, universe, report, now)
         conn.commit()
-        nuevos.append({"universe": universe, "n_resolved": report["n_resolved"],
+        nuevos.append({"universe": universe, "ruleset": ruleset,
+                       "n_resolved": report["n_resolved"],
                        "ci_upper": ci_hi, "expectancy": report["expectancy_r"]})
     return nuevos
 

@@ -14,13 +14,13 @@ from __future__ import annotations
 import argparse
 import csv
 import statistics
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import rules
+from . import equities, kill_rule, rules
 from .geometry import assert_geometry
 from .resolver import RESOLVER_VERSION, Candle, resolve
-from .store import connect, insert_resolution, insert_signal
+from .store import RowRejected, connect, insert_resolution, insert_signal
 
 CORPUS_DIR = Path(__file__).resolve().parents[1] / "corpus"
 TIMEFRAME = "1h"
@@ -39,7 +39,30 @@ def _median(values: list[float]) -> float:
     return statistics.median(values) if values else 0.0
 
 
-def run(symbol: str, db_path: str, max_bars: int) -> dict:
+def _parse_iso(value: str) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _in_cooldown(conn, symbol: str, side: str, bar_ts: str, max_bars: int) -> bool:
+    bar_dt = _parse_iso(bar_ts)
+    if bar_dt is None:
+        return False
+    hours = equities.cooldown_hours(symbol, max_bars)
+    cutoff = (bar_dt - timedelta(hours=hours)).isoformat()
+    hit = conn.execute(
+        "SELECT 1 FROM signals WHERE decision = 'SENT' AND symbol = ? AND side = ? "
+        "AND emitted_at > ? LIMIT 1",
+        (symbol, side, cutoff),
+    ).fetchone()
+    return hit is not None
+
+
+def run(symbol: str, db_path: str, max_bars: int,
+        apply_live_filters: bool = True) -> dict:
     """Evaluate every bar, resolve every SENT signal, write both to `db_path`."""
     candles = load_candles(symbol)
     counts = {d: 0 for d in DECISIONS}
@@ -56,7 +79,28 @@ def run(symbol: str, db_path: str, max_bars: int) -> dict:
                 skipped += 1
                 continue
 
-            signal_id = insert_signal(conn, **result)
+            if apply_live_filters and result.get("decision") == "SENT":
+                if kill_rule.is_retired(conn, equities.universe_of(symbol)):
+                    fila = kill_rule.retirement(conn, equities.universe_of(symbol))
+                    result["decision"] = "SUPPRESSED"
+                    result["decision_reason"] = (
+                        f"universo retirado el {fila['retired_at'][:10]}: {fila['note']}"
+                    )
+                elif not equities.side_allowed(symbol, result["side"]):
+                    result["decision"] = "SUPPRESSED"
+                    result["decision_reason"] = equities.side_rejection_reason(
+                        symbol, result["side"]
+                    )
+                elif _in_cooldown(conn, symbol, result["side"], result["bar_ts"], max_bars):
+                    result["decision"] = "SUPPRESSED"
+                    result["decision_reason"] = "cooldown: same episode already alerted"
+
+            try:
+                signal_id = insert_signal(conn, **result)
+            except RowRejected as exc:
+                if exc.constraint == "ux_signal_dedup":
+                    continue
+                raise
             counts[result["decision"]] += 1
             if result["decision"] != "SENT":
                 continue
@@ -65,13 +109,12 @@ def run(symbol: str, db_path: str, max_bars: int) -> dict:
                                        result["sl_price"], result["tp1_price"],
                                        result["tp2_price"])
             resolution = resolve(geometry, candles[index + 1:], max_bars)
-            resolved_at = resolution.exit_bar_ts or candles[index].ts
-            insert_resolution(conn, signal_id=signal_id, resolver_version=RESOLVER_VERSION,
-                              resolved_at=resolved_at, **resolution.as_row())
-
             if resolution.outcome == "VOID":
                 n_void += 1  # ran out of candles at the tail of the corpus
                 continue
+            resolved_at = resolution.exit_bar_ts or candles[index].ts
+            insert_resolution(conn, signal_id=signal_id, resolver_version=RESOLVER_VERSION,
+                              resolved_at=resolved_at, **resolution.as_row())
             r_realized.append(resolution.r_realized)
             mfe.append(resolution.mfe_r)
             mae.append(resolution.mae_r)

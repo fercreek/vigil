@@ -121,7 +121,8 @@ def _fetch_resolved(conn: sqlite3.Connection, ruleset: str | None,
                     universe: str | None = None) -> list[sqlite3.Row]:
     clause, params = _where(ruleset, universe)
     sql = ("SELECT s.id, s.breakeven_wr, r.r_realized, r.mfe_r, r.mae_r FROM signals s "
-          "JOIN resolutions r ON r.signal_id = s.id WHERE s.decision = 'SENT'" + clause)
+          "JOIN resolutions r ON r.signal_id = s.id "
+          "WHERE s.decision = 'SENT' AND r.outcome <> 'VOID'" + clause)
     return conn.execute(sql, params).fetchall()
 
 
@@ -167,12 +168,13 @@ def _taken_feedback(conn: sqlite3.Connection, resolved_rows: Sequence[sqlite3.Ro
 
 
 def build_report(conn: sqlite3.Connection, ruleset: str | None = None,
-                 universe: str | None = None) -> dict[str, Any]:
+                 universe: str | None = None, now: datetime | None = None,
+                 ci_seed: int | None = None) -> dict[str, Any]:
     emitted = _counts_by_decision(conn, ruleset, universe)
     total_emitted = sum(emitted.values())
     resolved = _fetch_resolved(conn, ruleset, universe)
     n_resolved = len(resolved)
-    orphans = _count_orphans(conn, ruleset, universe=universe)
+    orphans = _count_orphans(conn, ruleset, now=now, universe=universe)
 
     r_values = [row["r_realized"] for row in resolved]
     mfe_values = [row["mfe_r"] for row in resolved]
@@ -180,7 +182,7 @@ def build_report(conn: sqlite3.Connection, ruleset: str | None = None,
     breakeven_values = [row["breakeven_wr"] for row in resolved if row["breakeven_wr"] is not None]
 
     expectancy = statistics.fmean(r_values) if r_values else 0.0
-    ci_lo, ci_hi = bootstrap_ci(r_values) if r_values else (0.0, 0.0)
+    ci_lo, ci_hi = bootstrap_ci(r_values, seed=ci_seed) if r_values else (0.0, 0.0)
     wr, wr_n = win_rate(r_values)
 
     marked, taken_total = _taken_rate(conn, resolved)
@@ -222,13 +224,15 @@ def build_report(conn: sqlite3.Connection, ruleset: str | None = None,
 
 
 def build_reports_by_universe(conn: sqlite3.Connection,
-                              ruleset: str | None = None) -> list[dict[str, Any]]:
+                              ruleset: str | None = None,
+                              now: datetime | None = None,
+                              ci_seed: int | None = None) -> list[dict[str, Any]]:
     """Un marcador por universo, nunca uno solo encima de los dos.
 
     Devuelve solo los universos que tienen algo que contar: al arrancar acciones
     el 2026-08-23 su marcador esta vacio durante semanas, y una seccion vacia al
     lado de una llena invita a leerlas juntas."""
-    reportes = [build_report(conn, ruleset, u) for u in UNIVERSES]
+    reportes = [build_report(conn, ruleset, u, now=now, ci_seed=ci_seed) for u in UNIVERSES]
     vivos = [r for r in reportes if r["total_emitted"] > 0]
     return vivos or reportes[:1]
 

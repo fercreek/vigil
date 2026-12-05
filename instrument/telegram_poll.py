@@ -164,23 +164,26 @@ def start_background(token: str, db_path: str | None) -> tuple[threading.Thread,
     return thread, stop
 
 
-def _scoreboard_per_ruleset(conn) -> str:
-    """One report per ruleset, never one aggregate.
+def _scoreboard_per_ruleset(conn, now: datetime | None = None,
+                            ci_seed: int | None = None) -> str:
+    """One report per (ruleset, universe), never one aggregate.
 
-    scoreboard.py exists to decide whether A ruleset lives or dies, and the button
-    Fernando actually presses was calling build_report() with no ruleset -- averaging
-    the pullback and the breakout into a single kill-rule verdict. A dying strategy
-    hides behind a healthy one in that number, which is the one question the
-    instrument is for.
+    scoreboard.py exists to decide whether A ruleset lives or dies, and crypto
+    vs equities do not share evidence or hold-time clocks (72h vs ~372h). Even
+    when SENT signals exist under a ruleset_version, each ruleset is split by
+    universe via build_reports_by_universe().
     """
     versions = [r[0] for r in conn.execute(
         "SELECT DISTINCT ruleset_version FROM signals WHERE decision = 'SENT' "
         "ORDER BY ruleset_version")]
     if not versions:
-        # Un marcador por universo. Antes de que existieran las acciones esto
-        # devolvia uno solo; con las dos poblaciones dentro, una sola cifra
-        # promedia n=138 con n=26 y no describe a ninguna de las dos.
-        return "\n\n".join(scoreboard.render_report(r)
-                            for r in scoreboard.build_reports_by_universe(conn))
-    return "\n\n".join(
-        scoreboard.render_report(scoreboard.build_report(conn, ruleset=v)) for v in versions)
+        reports = scoreboard.build_reports_by_universe(conn, now=now, ci_seed=ci_seed)
+    else:
+        reports = [
+            report
+            for v in versions
+            for report in scoreboard.build_reports_by_universe(
+                conn, ruleset=v, now=now, ci_seed=ci_seed
+            )
+        ]
+    return "\n\n".join(scoreboard.render_report(r) for r in reports)
