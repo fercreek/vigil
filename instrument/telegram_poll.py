@@ -31,6 +31,15 @@ logger = logging.getLogger(__name__)
 _API = "https://api.telegram.org/bot{token}/{method}"
 LONG_POLL_SECONDS = 25
 GETUPDATES_RETRY_SECONDS = 5
+GETUPDATES_AUTH_BACKOFF_SECONDS = 300
+
+
+class TelegramApiError(RuntimeError):
+    """Telegram returned ok=False on getUpdates."""
+
+    def __init__(self, error_code: int | None, description: str = "") -> None:
+        super().__init__(f"{error_code}: {description}" if error_code else description)
+        self.error_code = error_code
 
 # BTC as the reference symbol for "is the scanner alive": most liquid of the
 # six, and any real feed/process outage shows up on it first.
@@ -84,7 +93,7 @@ def _fetch_updates(token: str, offset: int) -> list[dict]:
     result = _api_call(token, "getUpdates", offset=offset, timeout=LONG_POLL_SECONDS)
     if not result.get("ok"):
         logger.error("getUpdates not ok: %s", result)
-        return []
+        raise TelegramApiError(result.get("error_code"), result.get("description", ""))
     return result.get("result", [])
 
 
@@ -151,9 +160,16 @@ def poll_forever(token: str, db_path: str | None, stop: threading.Event) -> None
         while not stop.is_set():
             try:
                 offset = poll_once(conn, token, offset)
+            except TelegramApiError as exc:
+                if exc.error_code in (401, 404):
+                    watch.record(conn, "telegram", "down", f"getUpdates {exc}")
+                    conn.commit()
+                    stop.wait(GETUPDATES_AUTH_BACKOFF_SECONDS)
+                else:
+                    stop.wait(GETUPDATES_RETRY_SECONDS)
             except requests.RequestException as exc:
                 logger.error("getUpdates failed: %s", exc)
-                time.sleep(GETUPDATES_RETRY_SECONDS)
+                stop.wait(GETUPDATES_RETRY_SECONDS)
 
 
 def start_background(token: str, db_path: str | None) -> tuple[threading.Thread, threading.Event]:

@@ -202,3 +202,30 @@ def test_getupdates_receives_the_offset(conn, monkeypatch):
 
     get_calls = [c for c in calls if c[0].endswith("/getUpdates")]
     assert get_calls[0][1]["offset"] == 42
+
+
+def test_poll_forever_backs_off_and_records_heartbeat_on_401(tmp_path, monkeypatch):
+    """A revoked Telegram token (401) must NOT spin-loop getUpdates."""
+    import threading
+    from instrument import watch
+
+    waits: list[float] = []
+    stop = threading.Event()
+
+    def fake_post(url, json=None, timeout=None):
+        return _FakeResponse({"ok": False, "error_code": 401, "description": "Unauthorized"})
+
+    def fake_wait(seconds):
+        waits.append(seconds)
+        stop.set()
+        return True
+
+    monkeypatch.setattr(telegram_poll.requests, "post", fake_post)
+    monkeypatch.setattr(stop, "wait", fake_wait)
+
+    db_file = str(tmp_path / "poll.db")
+    telegram_poll.poll_forever(TOKEN, db_file, stop)
+
+    assert waits == [telegram_poll.GETUPDATES_AUTH_BACKOFF_SECONDS]
+    with connect(db_file) as c:
+        assert watch._last_status(c, "telegram") == "down"

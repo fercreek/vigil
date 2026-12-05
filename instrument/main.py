@@ -320,13 +320,13 @@ def run_forever(db_path: str | None = None) -> None:
                                      _now())
                         conn.commit()
                 refreshed = knowledge_clock.refresh_if_due(conn, _now())
-                print(f"[{_now()}] sent={sent} resolved={resolved} knowledge={refreshed}")
+                print(f"[{_now()}] sent={sent} resolved={resolved} knowledge={refreshed}", flush=True)
             except FeedUnavailable as exc:
                 # A dead feed must look different from a quiet market. This is the
                 # distinction the legacy bot could not make for 54 days.
                 watch.record(conn, "feed", "down", str(exc), _now())
                 conn.commit()
-                print(f"[{_now()}] FEED DOWN: {exc}")
+                print(f"[{_now()}] FEED DOWN: {exc}", flush=True)
             time.sleep(SCAN_SLEEP_SECONDS)
 
 
